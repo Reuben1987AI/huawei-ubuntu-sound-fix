@@ -1,4 +1,4 @@
-# Huawei Matebook 14s / 16s soundcard fix for Ubuntu / Fedora / Arch
+# Huawei Matebook 14s / 16s soundcard fix for Ubuntu / Fedora / Arch / Omarchy
 
 ## Problem
 
@@ -30,6 +30,33 @@ A daemon has been implemented that monitors the connection/disconnection of head
 ```bash
 bash install.sh
 ```
+
+## Omarchy (Arch + PipeWire)
+
+This `master` branch is the original Ubuntu/Fedora version. It assumes one
+analog sink with `Speaker`/`Headphones` ports.
+
+Omarchy (Arch + PipeWire/WirePlumber) exposes the analog output as two
+mutually exclusive UCM profiles instead, so use the **`omarchy` branch**:
+
+```bash
+git checkout omarchy
+sudo bash install.sh
+```
+
+The `omarchy` branch:
+
+* switches the ALSA card profile (`HiFi (… Speaker …)` ↔
+  `HiFi (… Headphones …)`) instead of a sink port;
+* discovers the card and both profile names at runtime with
+  `pactl -f json` + `jq`;
+* reads the jack from the `Headphone Jack` ALSA card control;
+* unmutes the sink and re-asserts the codec pin if the kernel resets it;
+* installs `/etc/default/huawei-soundcard-monitor` with
+  `MODE=auto|speaker|headphones`.
+
+Tested on HUAWEI CREF-XX (Conexant SN6140, subsystem `0x19e53281`),
+Omarchy 4.5, kernel 7.2.x, PipeWire 1.6.x, WirePlumber 0.5.x.
 
 ## Daemon control commands
 ```bash
