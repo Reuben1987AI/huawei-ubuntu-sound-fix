@@ -37,27 +37,34 @@ On Omarchy (Arch + PipeWire + WirePlumber) the analog output is exposed as two
 mutually exclusive ALSA card profiles instead of two ports on one sink:
 
 ```text
-HiFi (HDMI1, HDMI2, HDMI3, Headphones, Mic1, Mic2)   # active when the jack reports plugged
+HiFi (HDMI1, HDMI2, HDMI3, Headphones, Mic1, Mic2)   # headphone path
 HiFi (HDMI1, HDMI2, HDMI3, Mic1, Mic2, Speaker)      # speaker path
 ```
 
-The daemon therefore:
+The daemon:
 
-* discovers the card and both profile names at runtime (`pactl list cards`);
-* switches to the Speaker/Headphones profile to match the jack;
-* reads the jack from the `Headphone Jack` ALSA card control (falls back to HDA
-  `GET_PIN_SENSE`), not from the `Headphone` mixer switch;
-* re-applies the HDA verbs after suspend / codec power-reset.
+* reads the jack from the `Headphone Jack` ALSA card control;
+* switches the card to the matching profile and keeps the analog sink as the
+  default (it never steals an HDMI/Bluetooth default);
+* unmutes the sink if PipeWire had it muted;
+* applies the HDA route: `0x16 0x701 0x1` + GPIO1 high + EAPD for speakers,
+  `0x16 0x701 0x0` + GPIO1 low for headphones;
+* re-asserts the pin select if the codec resets it (for example after an
+  audio stream is created or the codec powers back up).
 
-If jack detection is stuck (the control always reports `on`), force a mode in
+The service runs as root because `hda-verb` needs `/dev/snd/hwC0D0`. PipeWire
+commands are executed as the desktop user with `setpriv`, so no PAM session is
+created and `runuser` noise is avoided.
+
+To force an output instead of following the jack, edit
 `/etc/default/huawei-soundcard-monitor`:
 
 ```bash
 sudo sed -i 's/^MODE=.*/MODE=speaker/' /etc/default/huawei-soundcard-monitor
-sudo systemctl restart huawei-soundcard-headphones-monitor
 ```
 
-Valid values are `auto` (default), `speaker`, and `headphones`.
+Valid values are `auto` (default), `speaker`, and `headphones`. The daemon
+re-reads the file within a second; no restart needed.
 
 ## Daemon control commands
 ```bash
