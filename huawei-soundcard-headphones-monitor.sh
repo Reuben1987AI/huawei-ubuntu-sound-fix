@@ -105,6 +105,11 @@ eapd_value() {
     hda-verb "$HDA_DEV" 0x17 0xF0C 0 2>/dev/null | awk '/^value/{print $3; exit}'
 }
 
+pin_sel() {
+    [ -n "$HDA_DEV" ] || return 1
+    hda-verb "$HDA_DEV" 0x16 0xF01 0 2>/dev/null | awk '/^value/{print $3; exit}'
+}
+
 # --- PipeWire -------------------------------------------------------------
 
 find_audio_user() {
@@ -188,7 +193,7 @@ main() {
 
     local last_mode=""
     local ticks=0
-    local want want_profile active cur_eapd want_eapd warned=0
+    local want want_profile active cur_eapd want_eapd cur_sel want_sel warned=0
 
     while :; do
         MODE=auto
@@ -213,7 +218,7 @@ main() {
         fi
 
         # Keep the PipeWire card profile in sync (every 2 seconds).
-        if [ $((ticks % 2)) -eq 0 ]; then
+        if [ $((ticks % 4)) -eq 0 ]; then
             if find_profiles; then
                 want_profile=$(profile_for_mode "$want")
                 active=$(active_profile)
@@ -231,16 +236,25 @@ main() {
             fi
         fi
 
-        # Re-apply after suspend / runtime power management resets the codec.
+        # Re-apply if suspend, power management or the jack handler reset the
+        # codec routing (the jack handler often puts pin 0x16 back on DAC 0x10).
         want_eapd=0x0
-        [ "$want" = "speaker" ] && want_eapd=0x2
+        want_sel=0x0
+        if [ "$want" = "speaker" ]; then
+            want_eapd=0x2
+            want_sel=0x1
+        fi
+        reset=0
         cur_eapd=$(eapd_value)
-        if [ -n "$cur_eapd" ] && [ "$cur_eapd" != "$want_eapd" ]; then
-            log "codec reset detected, re-applying $want mode"
+        [ -n "$cur_eapd" ] && [ "$cur_eapd" != "$want_eapd" ] && reset=1
+        cur_sel=$(pin_sel)
+        [ -n "$cur_sel" ] && [ "$cur_sel" != "$want_sel" ] && reset=1
+        if [ "$reset" -eq 1 ]; then
+            log "codec routing reset, re-applying $want mode"
             apply_mode "$want"
         fi
 
-        sleep 1
+        sleep 0.5
         ticks=$((ticks + 1))
     done
 }
