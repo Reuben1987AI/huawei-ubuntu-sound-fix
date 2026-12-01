@@ -1,4 +1,4 @@
-# Huawei Matebook 14s / 16s soundcard fix for Ubuntu / Fedora / Arch
+# Huawei Matebook 14s / 16s soundcard fix for Ubuntu / Fedora / Arch / Omarchy
 
 ## Problem
 
@@ -28,8 +28,36 @@ A daemon has been implemented that monitors the connection/disconnection of head
 ## Install
 
 ```bash
-bash install.sh
+sudo bash install.sh
 ```
+
+## Omarchy / PipeWire notes
+
+On Omarchy (Arch + PipeWire + WirePlumber) the analog output is exposed as two
+mutually exclusive ALSA card profiles instead of two ports on one sink:
+
+```text
+HiFi (HDMI1, HDMI2, HDMI3, Headphones, Mic1, Mic2)   # active when the jack reports plugged
+HiFi (HDMI1, HDMI2, HDMI3, Mic1, Mic2, Speaker)      # speaker path
+```
+
+The daemon therefore:
+
+* discovers the card and both profile names at runtime (`pactl list cards`);
+* switches to the Speaker/Headphones profile to match the jack;
+* reads the jack from the `Headphone Jack` ALSA card control (falls back to HDA
+  `GET_PIN_SENSE`), not from the `Headphone` mixer switch;
+* re-applies the HDA verbs after suspend / codec power-reset.
+
+If jack detection is stuck (the control always reports `on`), force a mode in
+`/etc/default/huawei-soundcard-monitor`:
+
+```bash
+sudo sed -i 's/^MODE=.*/MODE=speaker/' /etc/default/huawei-soundcard-monitor
+sudo systemctl restart huawei-soundcard-headphones-monitor
+```
+
+Valid values are `auto` (default), `speaker`, and `headphones`.
 
 ## Daemon control commands
 ```bash
@@ -42,6 +70,13 @@ systemctl stop huawei-soundcard-headphones-monitor
 ## Environment
 
 This fix definitely works under Ubuntu 22.04 and Fedora 39 for laptop model Huawei MateBook 14s.
+
+The `omarchy` branch was adapted for:
+
+```text
+HUAWEI CREF-XX (MateBook), Conexant SN6140, codec subsystem 0x19e53281
+Omarchy 4.5, kernel 7.2.x, PipeWire 1.6.x + WirePlumber 0.5.x
+```
 
 ```bash
 $ inxi -F

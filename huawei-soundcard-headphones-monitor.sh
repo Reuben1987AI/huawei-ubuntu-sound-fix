@@ -1,143 +1,250 @@
 #!/bin/bash
+#
+# huawei-soundcard-headphones-monitor.sh
+# Omarchy / PipeWire edition.
+#
+# Hardware quirk (Huawei MateBook 14s/16s, Conexant SN6140 / Realtek):
+#   0x01 - Audio Function Group
+#   0x10 - Headphones DAC
+#   0x11 - Speaker DAC
+#   0x16 - Headphones Jack
+#   0x17 - Internal Speaker
+#
+# The Internal Speaker pin (0x17) ignores its own connection select and follows
+# the Headphones Jack pin (0x16). The headphone path also needs GPIO1 low, the
+# speaker path GPIO1 high + EAPD on 0x17.
+#
+# Differences from the Ubuntu/Fedora version:
+#   - PipeWire on this machine exposes the analog output as two mutually
+#     exclusive card profiles ("...Headphones..."/"...Speaker..."), not as
+#     ports of a single sink, so the daemon switches the card profile.
+#   - The card/profile/sink names are discovered at runtime instead of being
+#     hard-coded.
+#   - Jack state is read from the "Headphone Jack" card control (or HDA pin
+#     sense as a fallback), not from the "Headphone" mixer switch.
+#   - The codec state is re-applied after suspend/power management resets it.
+#
+# Manual override: put MODE=speaker or MODE=headphones in
+# /etc/default/huawei-soundcard-monitor (MODE=auto is the default).
 
-# [COMMENTS]
-#
-# Looks like there is some weird hardware design, because from my prospective, the interesting widgets are:
-# 0x01 - Audio Function Group
-# 0x10 - Headphones DAC (really both devices connected here)
-# 0x11 - Speaker DAC
-# 0x16 - Headphones Jack
-# 0x17 - Internal Speaker
-#
-# And:
-#
-# widgets 0x16 and 0x17 simply should be connected to different DACs 0x10 and 0x11, but Internal Speaker 0x17 ignores the connection select command and use the value from Headphones Jack 0x16.
-# Headphone Jack 0x16 is controlled with some weird stuff so it should be enabled with GPIO commands for Audio Group 0x01.
-# Internal Speaker 0x17 is coupled with Headphone Jack 0x16 so it should be explicitly disabled with EAPD/BTL Enable command.
-#
+set -u
 
-# ensures script can run only once at a time
-pidof -o %PPID -x $0 >/dev/null && echo "Script $0 already running" && exit 1
-
-# HDA device path, set dynamically after card detection
+MODE_FILE=/etc/default/huawei-soundcard-monitor
 HDA_DEV=""
+CARD_INDEX=""
+AUDIO_USER=""
+CARD_NAME=""
+SPK_PROFILE=""
+HP_PROFILE=""
 
-function move_output() {
-   hda-verb "$HDA_DEV" 0x16 0x701 "$@" > /dev/null 2> /dev/null || true
+log() {
+    printf '%s %s\n' "$(date '+%F %T')" "$*"
 }
 
-function move_output_to_speaker() {
-    move_output 0x0001
-}
+# --- hardware -------------------------------------------------------------
 
-function move_output_to_headphones() {
-    move_output 0x0000
-}
-
-function switch_to_speaker() {
-    move_output_to_speaker
-
-    # enable speaker
-    hda-verb "$HDA_DEV" 0x17 0x70C 0x0002 > /dev/null 2> /dev/null || true
-
-    # disable headphones
-    hda-verb "$HDA_DEV" 0x1 0x715 0x2 > /dev/null 2> /dev/null || true
-}
-
-function switch_to_headphones() {
-    move_output_to_headphones
-
-    # disable speaker
-    hda-verb "$HDA_DEV" 0x17 0x70C 0x0000 > /dev/null 2> /dev/null || true
-
-    # pin output mode
-    hda-verb "$HDA_DEV" 0x1 0x717 0x2 > /dev/null 2> /dev/null || true
-
-    # pin enable
-    hda-verb "$HDA_DEV" 0x1 0x716 0x2 > /dev/null 2> /dev/null || true
-
-    # clear pin value
-    hda-verb "$HDA_DEV" 0x1 0x715 0x0 > /dev/null 2> /dev/null || true
-
-    # sets sink port to headphones instead of the speaker
-    set_sink_port "[Out] Headphones"
-}
-
-function get_sound_card_index() {
-    card_index=$(cat /proc/asound/cards | grep sof-hda-dsp | head -n1 | grep -Eo "^\s*[0-9]+")
-    # remove leading white spaces
-    card_index="${card_index#"${card_index%%[![:space:]]*}"}"
-    echo $card_index
-}
-
-function set_sink_port() {
-    local port="$1"
-    local sink="alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__hw_sofhdadsp__sink"
-
-    # Find the user running the audio server (PipeWire or PulseAudio)
-    local audio_user
-    audio_user=$(ps -C pipewire -o user= 2>/dev/null | head -n1)
-    if [ -z "$audio_user" ]; then
-        audio_user=$(ps -C pulseaudio -o user= 2>/dev/null | head -n1)
+find_card_index() {
+    CARD_INDEX=$(awk '/sof-hda-dsp|SN6140|CX11970|Conexant/ {print $1; exit}' \
+        /proc/asound/cards 2>/dev/null)
+    if [ -n "$CARD_INDEX" ]; then
+        HDA_DEV="/dev/snd/hwC${CARD_INDEX}D0"
+        return 0
     fi
-
-    if [ -z "$audio_user" ]; then
-        echo "Warning: No audio server process found, cannot set sink port"
-        return
-    fi
-
-    local uid
-    uid=$(id -u "$audio_user" 2>/dev/null)
-
-    if [ -z "$uid" ]; then
-        echo "Warning: Cannot determine UID for user $audio_user"
-        return
-    fi
-
-    # Run pactl as the audio user with their session environment
-    runuser -u "$audio_user" -- env XDG_RUNTIME_DIR="/run/user/${uid}" \
-        pactl set-sink-port "$sink" "$port" 2>/dev/null || true
+    HDA_DEV=""
+    return 1
 }
 
-sleep 2 # allows audio system to initialise first
+hda() {
+    [ -n "$HDA_DEV" ] || return 1
+    hda-verb "$HDA_DEV" "$@" >/dev/null 2>&1
+}
 
-card_index=$(get_sound_card_index)
-if [ "$card_index" = "" ]; then
-    echo "sof-hda-dsp card is not found in /proc/asound/cards"
-    exit 1
-fi
+speaker_mode() {
+    hda 0x16 0x701 0x0001   # pin 0x16 -> speaker DAC 0x11
+    hda 0x17 0x70C 0x0002   # enable speaker EAPD
+    hda 0x1  0x717 0x0002   # GPIO1 direction = output
+    hda 0x1  0x716 0x0002   # GPIO1 unmask
+    hda 0x1  0x715 0x0002   # GPIO1 high
+}
 
-HDA_DEV="/dev/snd/hwC${card_index}D0"
-echo "Using HDA device: $HDA_DEV (card index: $card_index)"
+headphone_mode() {
+    hda 0x16 0x701 0x0000   # pin 0x16 -> headphone DAC 0x10
+    hda 0x17 0x70C 0x0000   # disable speaker EAPD
+    hda 0x1  0x717 0x0002   # GPIO1 direction = output
+    hda 0x1  0x716 0x0002   # GPIO1 unmask
+    hda 0x1  0x715 0x0000   # GPIO1 low
+}
 
-old_status=0
-
-while true; do
-    # if headphone jack isn't plugged:
-    if amixer "-c${card_index}" get Headphone | grep -q "off"; then
-        status=1
-	    move_output_to_speaker
-    # if headphone jack is plugged:
+apply_mode() {
+    if [ "$1" = "speaker" ]; then
+        speaker_mode
     else
-        status=2
-	    move_output_to_headphones
+        headphone_mode
+    fi
+}
+
+jack_plugged() {
+    local v
+
+    if [ -n "$CARD_INDEX" ]; then
+        v=$(amixer -c"$CARD_INDEX" cget iface=CARD,name='Headphone Jack' 2>/dev/null \
+            | sed -n 's/^[[:space:]]*: values=//p' | head -n1)
+        case "$v" in
+            on)  return 0 ;;
+            off) return 1 ;;
+        esac
     fi
 
-    if [ ${status} -ne ${old_status} ]; then
-        case "${status}" in
-            1)
-                message="Headphones disconnected"
-                switch_to_speaker
+    # Fallback: HDA GET_PIN_SENSE on the headphone pin (bit 31 = present).
+    v=$(hda-verb "$HDA_DEV" 0x16 0xF09 0 2>/dev/null | awk '/^value/{print $3; exit}')
+    [ -n "$v" ] && (( (v & 0x80000000) != 0 ))
+}
+
+eapd_value() {
+    [ -n "$HDA_DEV" ] || return 1
+    hda-verb "$HDA_DEV" 0x17 0xF0C 0 2>/dev/null | awk '/^value/{print $3; exit}'
+}
+
+# --- PipeWire -------------------------------------------------------------
+
+find_audio_user() {
+    AUDIO_USER=$(ps -C pipewire -o user= 2>/dev/null | head -n1 | tr -d ' ')
+    if [ -z "$AUDIO_USER" ]; then
+        AUDIO_USER=$(ps -C pulseaudio -o user= 2>/dev/null | head -n1 | tr -d ' ')
+    fi
+    [ -n "$AUDIO_USER" ]
+}
+
+as_audio_user() {
+    local uid
+    [ -n "$AUDIO_USER" ] || return 1
+    uid=$(id -u "$AUDIO_USER" 2>/dev/null) || return 1
+    runuser -u "$AUDIO_USER" -- env XDG_RUNTIME_DIR="/run/user/${uid}" "$@"
+}
+
+pactl_audio() {
+    as_audio_user pactl "$@"
+}
+
+# Discover the ALSA card and its analog profiles from "pactl list cards".
+find_profiles() {
+    local out line name card=""
+
+    find_audio_user || return 1
+    command -v pactl >/dev/null 2>&1 || return 1
+
+    out=$(pactl_audio list cards 2>/dev/null) || return 1
+    [ -n "$out" ] || return 1
+
+    CARD_NAME=""
+    SPK_PROFILE=""
+    HP_PROFILE=""
+
+    while IFS= read -r line; do
+        case "$line" in
+            $'\tName: '*)
+                card=${line#*$'\tName: '}
+                card=${card%%$'\t'*}
                 ;;
-            2)
-                message="Headphones connected"
-                switch_to_headphones
+            $'\t\t'*)
+                name=${line#$'\t\t'}
+                name=${name%%:*}
+                case "$name" in
+                    HiFi*Speaker*)    CARD_NAME="$card"; SPK_PROFILE="$name" ;;
+                    HiFi*Headphones*) CARD_NAME="$card"; HP_PROFILE="$name" ;;
+                esac
                 ;;
         esac
+    done <<< "$out"
 
-        echo "${message}"
-        old_status=$status
-    fi
+    [ -n "$CARD_NAME" ] && [ -n "$SPK_PROFILE" ] && [ -n "$HP_PROFILE" ]
+}
 
-    sleep .3
-done
+active_profile() {
+    pactl_audio list cards 2>/dev/null \
+        | sed -n 's/^[[:space:]]*Active Profile: //p' \
+        | head -n1
+}
+
+profile_for_mode() {
+    case "$1" in
+        speaker)    printf '%s' "$SPK_PROFILE" ;;
+        headphones) printf '%s' "$HP_PROFILE" ;;
+    esac
+}
+
+# --- main -----------------------------------------------------------------
+
+main() {
+    log "starting"
+
+    while ! find_card_index || [ ! -e "$HDA_DEV" ]; do
+        log "waiting for the HDA codec..."
+        sleep 2
+    done
+    log "using $HDA_DEV (card index $CARD_INDEX)"
+
+    find_audio_user || true
+
+    local last_mode=""
+    local ticks=0
+    local want want_profile active cur_eapd want_eapd warned=0
+
+    while :; do
+        MODE=auto
+        if [ -r "$MODE_FILE" ]; then
+            # shellcheck disable=SC1090
+            . "$MODE_FILE"
+        fi
+
+        if [ "$MODE" = "speaker" ] || [ "$MODE" = "headphones" ]; then
+            want=$MODE
+        elif jack_plugged; then
+            want=headphones
+        else
+            want=speaker
+        fi
+
+        if [ "$want" != "$last_mode" ]; then
+            log "mode -> $want"
+            apply_mode "$want"
+            last_mode=$want
+            ticks=0
+        fi
+
+        # Keep the PipeWire card profile in sync (every 2 seconds).
+        if [ $((ticks % 2)) -eq 0 ]; then
+            if find_profiles; then
+                want_profile=$(profile_for_mode "$want")
+                active=$(active_profile)
+                if [ -n "$want_profile" ] && [ "$active" != "$want_profile" ]; then
+                    if pactl_audio set-card-profile "$CARD_NAME" "$want_profile" >/dev/null 2>&1; then
+                        log "profile -> $want_profile"
+                        sleep 0.3
+                        apply_mode "$want"
+                        warned=0
+                    elif [ "$warned" -eq 0 ]; then
+                        log "warning: cannot switch the PipeWire profile yet"
+                        warned=1
+                    fi
+                fi
+            fi
+        fi
+
+        # Re-apply after suspend / runtime power management resets the codec.
+        want_eapd=0x0
+        [ "$want" = "speaker" ] && want_eapd=0x2
+        cur_eapd=$(eapd_value)
+        if [ -n "$cur_eapd" ] && [ "$cur_eapd" != "$want_eapd" ]; then
+            log "codec reset detected, re-applying $want mode"
+            apply_mode "$want"
+        fi
+
+        sleep 1
+        ticks=$((ticks + 1))
+    done
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

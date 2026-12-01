@@ -1,9 +1,13 @@
 [Unit]
-Description=Huawei soundcard headphones monitor
+Description=Huawei MateBook soundcard headphones monitor
+After=sound.target
+StartLimitIntervalSec=0
 
 [Service]
+Type=simple
 ExecStart=/usr/local/bin/huawei-soundcard-headphones-monitor.sh
 Restart=always
+RestartSec=2
 User=root
 
 [Install]
