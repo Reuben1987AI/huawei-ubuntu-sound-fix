@@ -26,12 +26,14 @@ And:
 
 ## Solution
 
-A daemon has been implemented that monitors the connection/disconnection of headphones and accesses the sound card device in order to switch playback to the right place.
+A daemon monitors the headphone jack and sets the codec route. On the Omarchy
+branch it also keeps a persistent PipeWire output so playback does not lose its
+device when the ALSA card profile changes.
 
 ## Omarchy branch
 
 This branch adapts the daemon to Arch + PipeWire/WirePlumber, as shipped by
-Omarchy. It is based on `master`, but the PipeWire plumbing is different.
+Omarchy.
 
 ### Tested environment
 
@@ -46,36 +48,57 @@ WirePlumber: 0.5.18
 pactl:       17.0
 ```
 
-### What is different from `master`
+### How the hardware works
 
-On Omarchy the analog output is exposed as two **mutually exclusive UCM
-profiles**, not as two ports of one sink:
+The headphone jack and the internal speaker amplifier share the analog output
+line of pin `0x16`.
+
+* `0x16` selects DAC `0x10` (headphones) or `0x11` (speaker).
+* The speaker amplifier is switched by EAPD on pin `0x17`.
+* The headphone jack tap is opened by GPIO1 driven low.
+* The generic HDA driver does not know this wiring, so it can enable both
+  outputs or leave both silent.
+
+### What the daemon does
+
+On every jack change (or forced mode), the daemon:
+
+* switches the ALSA card between the `Headphones` and `Speaker` UCM profiles;
+* sets pin `0x16` to the matching DAC, EAPD on `0x17`, GPIO1, and the
+  Speaker/Headphone mixer switches;
+* re-checks pin `0x16`, EAPD, and GPIO1 every second and re-applies the full
+  route when the codec driver restores its own defaults.
+
+The re-check matters because the speaker amplifier shares the pin `0x16` line.
+If the driver turns EAPD back on while headphones are selected, the speakers
+start playing the headphone signal, so both outputs are audible.
+
+### Why the persistent output
+
+The two UCM profiles expose two different analog sinks. Switching profiles
+destroys one sink and creates the other. A browser attached to the old sink
+sees its output device disappear and may pause a video.
+
+The daemon creates a null sink named `Huawei Media` (`huawei_media`) and links
+its monitor to the current hardware sink:
 
 ```text
-HiFi (HDMI1, HDMI2, HDMI3, Headphones, Mic1, Mic2)   # headphone path
-HiFi (HDMI1, HDMI2, HDMI3, Mic1, Mic2, Speaker)      # speaker path
+application -> Huawei Media (persistent) -> Speaker or Headphones sink
 ```
 
-`pactl set-sink-port` cannot switch between them, because the `Speaker` port
-does not exist in the Headphones profile (and vice versa). This branch
-therefore:
+`Huawei Media` never disappears during a jack change. Only the second link is
+recreated, so playback keeps its PipeWire device and continues.
 
-* switches the ALSA card profile instead of a sink port;
-* discovers the card and both profile names at runtime with
-  `pactl -f json list cards` + `jq` (no hard-coded names);
-* reads the jack from the `Headphone Jack` ALSA card control, not from the
-  `Headphone` mixer switch;
-* applies the proven HDA route after every profile switch:
-  * speakers: `0x16 0x701 0x1`, EAPD on `0x17`, GPIO1 high;
-  * headphones: `0x16 0x701 0x0`, EAPD off, GPIO1 low;
-* re-asserts the pin select if the codec resets it (for example after an audio
-  stream is created or the codec powers back up);
-* unmutes the PipeWire sink if it was muted (a muted sink caused silent
-  speakers even with a correct codec route).
+The daemon makes `Huawei Media` the default output when the previous default
+was analog, `Huawei Media`, or empty. An HDMI or Bluetooth default is left
+alone.
 
-The service runs as root because `hda-verb` needs `/dev/snd/hwC0D0`. PipeWire
-commands are executed as the desktop user with `setpriv`, so no PAM session is
-created and `runuser` log noise is avoided.
+`Huawei Media` carries the user-facing volume. The hardware sink is kept at
+100% and unmuted. The daemon uses `pactl` and `pw-link` as the desktop user
+through `setpriv`; `hda-verb` still needs root.
+
+The bridge is created and maintained by the daemon, not by a separate config
+file. If PipeWire restarts, the next maintenance pass recreates it.
 
 ### Install
 
@@ -86,8 +109,7 @@ sudo bash install.sh
 
 The installer:
 
-* installs `alsa-tools`, `alsa-utils` and `jq` with `pacman -S --needed`
-  (it never uses `-Sy`);
+* checks/installs `alsa-tools`, `alsa-utils`, and `jq`;
 * copies the daemon to `/usr/local/bin/huawei-soundcard-headphones-monitor.sh`;
 * installs the unit at
   `/etc/systemd/system/huawei-soundcard-headphones-monitor.service`;
@@ -95,11 +117,8 @@ The installer:
   not exist;
 * enables and starts the service.
 
-Uninstall:
-
-```bash
-sudo bash uninstall.sh
-```
+If audio was already playing during installation, restart it once so it picks
+the new `Huawei Media` output.
 
 ### Configuration
 
@@ -118,7 +137,7 @@ sudo sed -i 's/^MODE=.*/MODE=speaker/' /etc/default/huawei-soundcard-monitor
 sudo sed -i 's/^MODE=.*/MODE=auto/'    /etc/default/huawei-soundcard-monitor
 ```
 
-### Verify it is working
+### Verify
 
 ```bash
 systemctl status huawei-soundcard-headphones-monitor
@@ -130,40 +149,80 @@ Expected journal lines on a plug/unplug:
 ```text
 mode -> speaker
 profile -> HiFi (HDMI1, HDMI2, HDMI3, Mic1, Mic2, Speaker)
-default sink -> ...HiFi__Speaker__sink
+bridge -> huawei_media
+default sink -> huawei_media
+hardware sink -> ...HiFi__Speaker__sink
 mode -> headphones
 profile -> HiFi (HDMI1, HDMI2, HDMI3, Headphones, Mic1, Mic2)
-default sink -> ...HiFi__Headphones__sink
+hardware sink -> ...HiFi__Headphones__sink
 ```
 
-Check the codec route directly:
+`bridge ->` and `default sink ->` appear only when the daemon creates the
+bridge or changes the default.
+
+Check the bridge, default, and links:
 
 ```bash
-# speakers:   0x10 0x11*
-# headphones: 0x10* 0x11
-awk '/^Node 0x16 /{n=1;next} n&&/^Node /{n=0} n&&/0x10.*0x11/{print; exit}' \
-    /proc/asound/card0/codec#0
-
-# jack state (on = plugged)
-amixer -c0 cget iface=CARD,name='Headphone Jack'
-
-# active profile
-pactl list cards | grep 'Active Profile'
+pactl list short sinks | grep huawei_media
+pactl get-default-sink
+pw-link -l | grep huawei_media
 ```
 
-### Known limitation
+Check the codec gates:
 
-Switching between the two profiles destroys the current PipeWire sink and
-creates the other one. A running application can therefore see its output
-device disappear for a moment when you plug or unplug the headphones; browsers
-such as YouTube/Brave may pause playback and need to be resumed. The audio
-route itself is correct and the daemon recovers immediately.
+```bash
+grep -A6 '^Node 0x16 ' /proc/asound/card0/codec#0
+grep -A6 '^Node 0x17 ' /proc/asound/card0/codec#0
+grep 'IO\[1\]:' /proc/asound/card0/codec#0
+```
 
-This is a limitation of the two-profile UCM model, not of the jack detection.
-A single-profile variant that keeps one sink alive and only changes the codec
-route would avoid the pause, but it would no longer show a separate
-"Headphones" device in the desktop audio UI. That variant is not implemented
-here.
+Headphones: `0x16` connection `0x10*`, EAPD `0x17` value `0x0`, GPIO1 `data=0`.
+Speakers: `0x16` connection `0x11*`, EAPD `0x17` value `0x2`, GPIO1 `data=2`.
+
+Start audio, plug or unplug the headphones, and confirm the same application
+stream keeps playing while `Huawei Media` stays the default output.
+
+On this machine, a running stream stayed on `huawei_media` across a forced
+speaker-to-headphones switch. The default stayed `huawei_media`; only the link
+to the hardware sink changed.
+
+### Uninstall
+
+```bash
+sudo bash uninstall.sh
+```
+
+The uninstaller stops the service, moves the default output back to a physical
+sink if needed, unloads the `Huawei Media` module, and removes the daemon, unit,
+and `/etc/default/huawei-soundcard-monitor`.
+
+### Known limitations
+
+* The physical `Speaker` and `Headphones` sinks remain in the output switcher.
+  Choosing them directly bypasses the bridge and can make media pause again.
+  Use `Huawei Media` for the protected analog path.
+* HDMI, Bluetooth, and other non-analog defaults are left alone, so they do not
+  pass through the bridge.
+* While `Huawei Media` is the default, the daemon links it directly to the
+  hardware sink. An intermediate DSP/tuning sink is not used on that path.
+* The daemon checks the bridge and profile every 30 seconds. A manual change to
+  the physical analog sink can therefore last until the next check.
+
+### Kernel fix
+
+There is an upstream ALSA patch for related Huawei MateBook 16s units
+(`0x19e5:0x3291` through `0x19e5:0x3294`) that implements the shared-line
+routing and EAPD/GPIO gating in the Conexant driver:
+
+<https://lkml.iu.edu/hypermail/linux/kernel/2610.3/01058.html>
+
+This machine reports subsystem `0x19e5:0x3281`, and kernel
+`7.2.15-4-omarchy` has no quirk for it. The daemon's EAPD/GPIO re-check is the
+userspace compensation.
+
+The kernel quirk only fixes which transducer plays. It does not change how
+PipeWire exposes the two UCM profiles, so the `Huawei Media` bridge remains
+useful for uninterrupted browser playback.
 
 ## Daemon control commands
 ```bash
@@ -187,7 +246,7 @@ Machine:
   Type: Laptop System: HUAWEI product: HKF-WXX v: M1010
     serial: <superuser required>
   Mobo: HUAWEI model: HKF-WXX-PCB v: M1010 serial: <superuser required>
-    UEFI: HUAWEI v: 1.06 date: 07/22/2022
+  UEFI: HUAWEI v: 1.06 date: 07/22/2022
 ```
 
 The `omarchy` branch was tested on the environment listed under
@@ -198,7 +257,7 @@ The `omarchy` branch was tested on the environment listed under
 If you want to thank me for this solution, you can subscribe to my [Github profile](https://github.com/Smoren) and also give stars to [my open source projects](https://github.com/Smoren?tab=repositories&q=&type=public&language=&sort=stargazers), e.g.:
 * [MolecuLarva](https://github.com/Smoren/molecular-ts) — Virtual chemistry simultaion. Visualization of the behavior of particles in 2-dimensional and 3-dimensional space for artifical life research.
 * [IterTools TS](https://github.com/Smoren/itertools-ts) — Extended itertools port for TypeScript and JavaScript. Provides a huge set of functions for working with iterable collections (including async ones).
-* [Genetic Search TS](https://github.com/Smoren/genetic-search-ts) — Multiprocessing Genetic Algorithm Implementation for TypeScript.
+* [Genetic Search TS](https://github.com/Smoren/genetic-search-ts) — Multiprocessing Genetic Algorithm Implementation in TypeScript.
 * [AbstractRepo](https://github.com/Smoren/abstractrepo-pypi) - Python Abstract Repository Pattern Components (with SQLAlchemy support).
 * [Schemator PHP](https://github.com/Smoren/schemator-php) — Schematic data mapper for converting nested data structures (any composition of associative arrays, non-associative arrays and objects) according to the given conversion schema.
-* [ArrayView PHP](https://github.com/Smoren/array-view-php) — tools to create array views for easy data manipulation, select elements using Python-like slice notation, enable efficient selection of elements using index lists and boolean masks.
+* [ArrayView PHP](https://github.com/Smoren/arrayview-php) — tools for creating array views for easy data manipulation, access elements using Python-like slice notation, enable efficient selection using index lists or boolean masks.

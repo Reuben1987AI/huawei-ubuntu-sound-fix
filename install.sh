@@ -32,7 +32,7 @@ install_deps() {
 }
 
 missing=""
-for bin in hda-verb amixer pactl jq setpriv; do
+for bin in hda-verb amixer pactl pw-link jq setpriv; do
     command -v "$bin" >/dev/null 2>&1 || missing="$missing $bin"
 done
 if [ -n "$missing" ]; then
@@ -40,7 +40,7 @@ if [ -n "$missing" ]; then
     install_deps
 fi
 
-for bin in hda-verb amixer pactl jq setpriv; do
+for bin in hda-verb amixer pactl pw-link jq setpriv; do
     if ! command -v "$bin" >/dev/null 2>&1; then
         echo "$bin is still missing." >&2
         exit 1
@@ -73,6 +73,8 @@ if systemctl is-active --quiet huawei-soundcard-headphones-monitor.service; then
     echo "Ready. Current mode:"
     journalctl -u huawei-soundcard-headphones-monitor -n 5 --no-pager \
         | sed -n 's/.*\(mode -> .*\)/  \1/p'
+    echo "Audio uses the persistent 'Huawei Media' output."
+    echo "If playback was already running, restart it once."
 else
     echo "Service failed to start. Check:" >&2
     echo "  journalctl -u huawei-soundcard-headphones-monitor -n 50" >&2

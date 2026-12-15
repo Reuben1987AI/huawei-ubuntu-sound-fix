@@ -13,6 +13,10 @@
 # "...Headphones". This daemon follows the headphone jack (or a forced MODE),
 # switches the card profile, then applies the codec route.
 #
+# A persistent "Huawei Media" null sink is the default output for the analog
+# path. Playback keeps its device while the daemon swaps the card profile and
+# reconnects the null sink to the new hardware sink.
+#
 # Override the jack in /etc/default/huawei-soundcard-monitor:
 #   MODE=auto        follow the headphone jack (default)
 #   MODE=speaker     force speakers
@@ -21,6 +25,9 @@
 set -u
 
 MODE_FILE=/etc/default/huawei-soundcard-monitor
+
+BRIDGE_SINK=huawei_media
+BRIDGE_DESC="Huawei Media"
 
 CARD_INDEX=0
 CODEC=/proc/asound/card0/codec#0
@@ -80,13 +87,62 @@ pin_sel() {
     ' "$CODEC" 2>/dev/null
 }
 
-# Only the pin select needs enforcing. The codec restores EAPD by itself and
-# it does not affect the headphone path (the Speaker switch stays off).
+# EAPD value on node 0x17: 2 = speaker amp on, 0 = off.
+eapd_17() {
+    awk '
+        $0 ~ "^Node 0x17 " { n = 1; next }
+        n && /^Node /      { n = 0 }
+        n && /EAPD 0x/     {
+            line = $0
+            sub(/^.*EAPD 0x/, "", line)
+            sub(/:.*/, "", line)
+            print line
+            exit
+        }
+    ' "$CODEC" 2>/dev/null
+}
+
+# GPIO1 state as three fields: enable dir data.
+gpio1_state() {
+    awk '
+        /^  IO\[1\]:/ {
+            en = dir = dat = ""
+            if (match($0, /enable=[0-9]+/)) en = substr($0, RSTART + 7, RLENGTH - 7)
+            if (match($0, /dir=[0-9]+/))    dir = substr($0, RSTART + 4, RLENGTH - 4)
+            if (match($0, /data=[0-9]+/))   dat = substr($0, RSTART + 5, RLENGTH - 5)
+            print en, dir, dat
+            exit
+        }
+    ' "$CODEC" 2>/dev/null
+}
+
+# Enforce every codec gate, not just the pin select. The driver restores
+# EAPD and GPIO1 after runtime power transitions; with headphones the
+# speaker amp shares the pin 0x16 line, so a restored EAPD makes the
+# speakers play the headphone signal too.
 route_ok() {
-    local want_sel=0 sel
-    if [ "$1" = speaker ]; then want_sel=1; fi
+    local want_sel=0 want_eapd=0 want_gpio=0
+    local sel eapd gpio en dir dat
+    if [ "$1" = speaker ]; then
+        want_sel=1
+        want_eapd=2
+        want_gpio=2
+    fi
+
     sel=$(pin_sel)
     if [ -n "$sel" ] && [ "$sel" != "$want_sel" ]; then return 1; fi
+
+    eapd=$(eapd_17)
+    if [ -n "$eapd" ] && [ "$eapd" != "$want_eapd" ]; then return 1; fi
+
+    gpio=$(gpio1_state)
+    if [ -n "$gpio" ]; then
+        read -r en dir dat <<< "$gpio"
+        if [ "$en" != 1 ] || [ "$dir" != 1 ] || [ "$dat" != "$want_gpio" ]; then
+            return 1
+        fi
+    fi
+
     return 0
 }
 
@@ -115,15 +171,18 @@ find_pipewire() {
 
 # pactl refuses to connect to another user's server as root, so drop to the
 # audio user with setpriv (no PAM session, unlike runuser/su).
-pactl_pw() {
+run_as_audio() {
     local uid=$PW_UID gid home
     [ -n "$uid" ] || return 1
     gid=$(id -g "$uid" 2>/dev/null) || gid=$uid
     home=$(getent passwd "$uid" 2>/dev/null | cut -d: -f6)
     setpriv --reuid="$uid" --regid="$gid" --init-groups \
         env HOME="${home:-/}" XDG_RUNTIME_DIR="/run/user/$uid" \
-        pactl "$@"
+        "$@"
 }
+
+pactl_pw() { run_as_audio pactl "$@"; }
+pwlink_pw() { run_as_audio pw-link "$@"; }
 
 discover_card() {
     local json
@@ -165,6 +224,70 @@ sink_for() {
         | jq -r --arg re "$re" '.[] | select(.name | contains($re)) | .name' | head -n1
 }
 
+bridge_exists() {
+    pactl_pw -f json list sinks 2>/dev/null \
+        | jq -e --arg n "$BRIDGE_SINK" 'any(.[]; .name == $n)' >/dev/null 2>&1
+}
+
+# Create the persistent output the browser plays to. Copy the current analog
+# sink's volume and mute once, so installing does not jump the volume.
+ensure_bridge() {
+    local ref=${1:-} vol muted i
+    find_pipewire || return 1
+    bridge_exists && return 0
+
+    if [ -n "$ref" ] && [ "$ref" != "$BRIDGE_SINK" ]; then
+        vol=$(pactl_pw get-sink-volume "$ref" 2>/dev/null \
+            | grep -o '[0-9]\+%' | head -n1)
+        muted=$(pactl_pw get-sink-mute "$ref" 2>/dev/null | awk '{print $2}')
+    fi
+
+    pactl_pw load-module module-null-sink \
+        "sink_name=$BRIDGE_SINK" \
+        "sink_properties=device.description=$BRIDGE_DESC" >/dev/null 2>&1 || return 1
+
+    for i in 1 2 3 4 5; do
+        bridge_exists && break
+        sleep 0.2
+    done
+    bridge_exists || return 1
+
+    if [ -n "${vol:-}" ]; then
+        pactl_pw set-sink-volume "$BRIDGE_SINK" "$vol" >/dev/null 2>&1 || true
+    fi
+    if [ "${muted:-}" = yes ]; then
+        pactl_pw set-sink-mute "$BRIDGE_SINK" 1 >/dev/null 2>&1 || true
+    fi
+    log "bridge -> $BRIDGE_SINK"
+    return 0
+}
+
+# Keep the bridge linked to the current hardware sink. The bridge takes over
+# the user-facing volume, so the hardware sink stays at unity and unmuted.
+maintain_bridge() {
+    local mode=$1 cur=$2 hw
+    find_pipewire || return 1
+    hw=$(sink_for "$mode")
+    [ -n "$hw" ] || return 1
+    ensure_bridge "$hw" || return 1
+
+    case "$cur" in
+        *HiFi__*|"$BRIDGE_SINK"|"")
+            if [ "$(pactl_pw get-default-sink 2>/dev/null)" != "$BRIDGE_SINK" ]; then
+                pactl_pw set-default-sink "$BRIDGE_SINK" >/dev/null 2>&1 \
+                    && log "default sink -> $BRIDGE_SINK"
+            fi
+            ;;
+    esac
+
+    pactl_pw set-sink-mute "$hw" 0 >/dev/null 2>&1 || true
+    pactl_pw set-sink-volume "$hw" 100% >/dev/null 2>&1 || true
+
+    pwlink_pw "$BRIDGE_SINK:monitor_FL" "$hw:playback_FL" >/dev/null 2>&1 || true
+    pwlink_pw "$BRIDGE_SINK:monitor_FR" "$hw:playback_FR" >/dev/null 2>&1 || true
+    return 0
+}
+
 set_profile() {
     local mode=$1 prof
     prof=$(profile_for "$mode")
@@ -188,7 +311,7 @@ main() {
     log "using $HDA_DEV (card $CARD_INDEX)"
 
     local MODE want applied="" jack last_jack="" stable=0 ticks=0
-    local cur new i vol
+    local cur new i
 
     while :; do
         MODE=auto
@@ -235,24 +358,10 @@ main() {
                 done
 
                 if [ -n "$new" ]; then
-                    # Follow the analog output, but never steal an
-                    # HDMI/Bluetooth default.
-                    case "$cur" in
-                        *HiFi__*|"")
-                            if [ "$new" != "$cur" ]; then
-                                pactl_pw set-default-sink "$new" >/dev/null 2>&1 \
-                                    && log "default sink -> $new"
-                            fi
-                            ;;
-                    esac
-                    if [ "$(pactl_pw get-sink-mute "$new" 2>/dev/null | awk '{print $2}')" = yes ]; then
-                        pactl_pw set-sink-mute "$new" 0 >/dev/null 2>&1 && log "unmuted $new"
-                    fi
-                    vol=$(pactl_pw get-sink-volume "$new" 2>/dev/null \
-                        | grep -o '[0-9]\+%' | head -n1)
-                    if [ "$vol" = 0% ]; then
-                        pactl_pw set-sink-volume "$new" 60% >/dev/null 2>&1 \
-                            && log "volume -> 60%"
+                    if maintain_bridge "$want" "$cur"; then
+                        log "hardware sink -> $new"
+                    else
+                        log "warning: could not route $BRIDGE_DESC to $new"
                     fi
                 fi
             fi
@@ -274,11 +383,16 @@ main() {
                 discover_card
             fi
         elif [ $((ticks % 30)) -eq 0 ]; then
-            if discover_card \
-                && [ "$(active_profile)" != "$(profile_for "$applied")" ]; then
-                log "profile drifted, restoring $applied"
-                set_profile "$applied"
-                apply_mode "$applied"
+            if discover_card; then
+                cur=$(pactl_pw get-default-sink 2>/dev/null)
+                if [ "$(active_profile)" != "$(profile_for "$applied")" ]; then
+                    log "profile drifted, restoring $applied"
+                    set_profile "$applied"
+                    apply_mode "$applied"
+                fi
+                if ! maintain_bridge "$applied" "$cur"; then
+                    log "warning: could not maintain the $BRIDGE_DESC route"
+                fi
             fi
         fi
 
